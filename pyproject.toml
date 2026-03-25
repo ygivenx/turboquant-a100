@@ -1,0 +1,21 @@
+[project]
+name = "turboquant"
+version = "0.1.0"
+description = "TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate — A100 implementation"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "transformers>=4.46.0",
+    "accelerate>=0.28.0",
+    "scipy>=1.12.0",
+    "datasets>=2.18.0",
+    "numpy>=1.26.0",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-benchmark", "matplotlib"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
