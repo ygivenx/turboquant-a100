@@ -67,7 +67,15 @@ def needle_in_haystack(
             parts.append(filler)
         context = " ".join(parts)
 
-        prompt = f"{context}\n\nQuestion: {question}\nAnswer:"
+        # Use chat template for instruct models, raw prompt for base models
+        raw_prompt = f"{context}\n\nQuestion: {question}\nAnswer:"
+        if hasattr(tokenizer, "apply_chat_template") and tokenizer.chat_template:
+            messages = [
+                {"role": "user", "content": f"Read the following text carefully:\n\n{context}\n\n{question} Reply with just the number, nothing else."}
+            ]
+            prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        else:
+            prompt = raw_prompt
         inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=ctx_len)
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
         actual_len = inputs["input_ids"].shape[1]
@@ -154,8 +162,8 @@ def throughput_test(
 
 def main():
     parser = argparse.ArgumentParser(description="TurboQuant KV Cache Benchmark (Qwen3.5)")
-    parser.add_argument("--model", type=str, default="Qwen/Qwen3.5-9B-Base",
-                        help="HuggingFace model ID (default: Qwen3.5-9B)")
+    parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-7B-Instruct",
+                        help="HuggingFace model ID (default: Qwen2.5-7B-Instruct)")
     parser.add_argument("--bits", type=int, nargs="+", default=[2, 3, 4])
     parser.add_argument("--mode", type=str, default="mse", choices=["mse", "ip"])
     parser.add_argument("--context-lengths", type=int, nargs="+", default=[1024, 4096, 16384, 65536])
@@ -220,8 +228,8 @@ def main():
             print(f"  Compressing {model_config.num_attention_layers}/{model_config.num_layers} layers "
                   f"(DeltaNet layers pass through uncompressed)")
 
-        def make_cache(b=bits, m=args.mode):
-            return make_cache_for_model(args.model, bits=b, mode=m)
+        def make_cache(b=bits, m=args.mode, cfg=model.config):
+            return make_cache_for_model(cfg, bits=b, mode=m)
 
         print("Needle-in-haystack:")
         tq_needle = needle_in_haystack(model, tokenizer, cache_factory=make_cache, context_lengths=args.context_lengths)

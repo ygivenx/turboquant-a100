@@ -47,6 +47,7 @@ class TurboQuantMSE(nn.Module):
             (indices, norms) — indices are (..., d) integer codes,
             norms are (...,) original vector norms for rescaling
         """
+        x = x.float()
         norms = x.norm(dim=-1, keepdim=True).clamp(min=1e-8)
         x_normalized = x / norms
 
@@ -112,7 +113,8 @@ class TurboQuantIP(nn.Module):
         Returns:
             (mse_indices, norms, qjl_signs, residual_norms)
         """
-        # Stage 1: MSE quantize
+        # Stage 1: MSE quantize (cast to float for numerical stability)
+        x = x.float()
         mse_indices, norms = self.mse_quant.quantize(x)
         x_mse = self.mse_quant.dequantize(mse_indices, norms)
 
