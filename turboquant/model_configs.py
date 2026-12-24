@@ -86,6 +86,15 @@ KNOWN_CONFIGS: dict[str, ModelKVConfig] = {
         total_params="35B", active_params="3B",
         notes="MoE — 35B total, 3B active. Fits on 2x A100 40GB",
     ),
+    # Qwen2.5 — standard transformer, instruct-tuned (good for needle test)
+    "Qwen/Qwen2.5-7B-Instruct": ModelKVConfig(
+        model_id="Qwen/Qwen2.5-7B-Instruct",
+        num_layers=28, num_kv_heads=4, head_dim=128,
+        attention_layer_indices=None,
+        total_params="7.6B", active_params="7.6B",
+        max_context=131072,
+        notes="Standard transformer, instruct-tuned. All 28 layers have KV cache.",
+    ),
     # Llama 3.1 for comparison
     "meta-llama/Llama-3.1-8B-Instruct": ModelKVConfig(
         model_id="meta-llama/Llama-3.1-8B-Instruct",

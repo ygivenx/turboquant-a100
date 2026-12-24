@@ -1,56 +1,35 @@
 """
 TurboQuant KV cache integration for HuggingFace Transformers.
 
-Hooks into the model's attention layers to compress keys and values
-on-the-fly during generation.
-
-Supports hybrid architectures (Qwen3.5) where only some layers have KV caches.
+Two cache implementations:
+  1. TurboQuantKVCache — for standard transformers (Llama, Mistral, Qwen2.5, etc.)
+  2. make_qwen35_cache() — for Qwen3.5's hybrid DeltaNet + Attention architecture.
+     Subclasses the actual Qwen3_5DynamicCache so isinstance checks pass.
 """
 
 import torch
 import torch.nn as nn
-from transformers import DynamicCache
 from turboquant.quantizer import TurboQuantMSE, TurboQuantIP
 
 
-class TurboQuantKVCache(DynamicCache):
-    """Drop-in replacement for HuggingFace DynamicCache with TurboQuant compression.
+class _QuantizerMixin:
+    """Shared quantizer management for both cache types."""
 
-    Supports:
-    - Standard transformers (all layers have KV cache)
-    - Hybrid architectures like Qwen3.5 (only attention layers have KV cache)
-
-    Usage:
-        cache = TurboQuantKVCache(bits=3, mode="mse")
-        outputs = model.generate(..., past_key_values=cache)
-
-        # For hybrid models, skip compression on DeltaNet layers:
-        cache = TurboQuantKVCache(bits=3, skip_layers={0,1,2, 4,5,6, ...})
-    """
-
-    def __init__(
-        self,
-        bits: int = 3,
-        mode: str = "mse",
-        seed: int = 42,
-        skip_layers: set[int] | None = None,
-    ):
-        super().__init__()
-        self.bits = bits
-        self.mode = mode
-        self.seed = seed
-        self.skip_layers = skip_layers or set()
+    def _init_quantizer_state(self, bits: int, mode: str, seed: int):
+        self._tq_bits = bits
+        self._tq_mode = mode
+        self._tq_seed = seed
         self._quantizers: dict[tuple[int, str], nn.Module] = {}
-        self._compressed_keys: list[dict | None] = []
-        self._compressed_values: list[dict | None] = []
+        self._compressed_keys: dict[int, dict] = {}
+        self._compressed_values: dict[int, dict] = {}
 
     def _get_quantizer(self, dim: int, device: torch.device) -> nn.Module:
         key = (dim, str(device))
         if key not in self._quantizers:
-            if self.mode == "ip":
-                q = TurboQuantIP(dim, bits=self.bits, seed=self.seed)
+            if self._tq_mode == "ip":
+                q = TurboQuantIP(dim, bits=self._tq_bits, seed=self._tq_seed)
             else:
-                q = TurboQuantMSE(dim, bits=self.bits, seed=self.seed)
+                q = TurboQuantMSE(dim, bits=self._tq_bits, seed=self._tq_seed)
             q = q.to(device)
             self._quantizers[key] = q
         return self._quantizers[key]
@@ -61,11 +40,11 @@ class TurboQuantKVCache(DynamicCache):
         quantizer = self._get_quantizer(head_dim, tensor.device)
         flat = tensor.reshape(-1, head_dim)
 
-        if self.mode == "ip":
+        if self._tq_mode == "ip":
             mse_idx, norms, qjl_signs, res_norms = quantizer.quantize(flat)
             return {
                 "shape": tensor.shape,
-                "mse_indices": mse_idx.to(torch.uint8 if self.bits <= 8 else torch.int16),
+                "mse_indices": mse_idx.to(torch.uint8 if self._tq_bits <= 8 else torch.int16),
                 "norms": norms.to(torch.float16),
                 "qjl_signs": qjl_signs.to(torch.int8),
                 "residual_norms": res_norms.to(torch.float16),
@@ -75,7 +54,7 @@ class TurboQuantKVCache(DynamicCache):
             indices, norms = quantizer.quantize(flat)
             return {
                 "shape": tensor.shape,
-                "indices": indices.to(torch.uint8 if self.bits <= 8 else torch.int16),
+                "indices": indices.to(torch.uint8 if self._tq_bits <= 8 else torch.int16),
                 "norms": norms.to(torch.float16),
                 "mode": "mse",
             }
@@ -102,6 +81,46 @@ class TurboQuantKVCache(DynamicCache):
 
         return recon.reshape(shape)
 
+    def memory_usage_bytes(self) -> int:
+        total = 0
+        for comp in list(self._compressed_keys.values()) + list(self._compressed_values.values()):
+            for k, v in comp.items():
+                if isinstance(v, torch.Tensor):
+                    total += v.nelement() * v.element_size()
+        return total
+
+    def memory_usage_mb(self) -> float:
+        return self.memory_usage_bytes() / (1024 * 1024)
+
+
+class TurboQuantKVCache(_QuantizerMixin):
+    """TurboQuant cache for standard transformers (Llama, Mistral, Qwen2.5, etc.).
+
+    Usage:
+        cache = TurboQuantKVCache(bits=3, mode="mse")
+        outputs = model.generate(..., past_key_values=cache)
+    """
+
+    def __init__(self, bits: int = 3, mode: str = "mse", seed: int = 42):
+        from transformers import DynamicCache
+        self._inner = DynamicCache()
+        self._init_quantizer_state(bits, mode, seed)
+
+    def __getattr__(self, name):
+        if name.startswith("_") or name in (
+            "update", "get_seq_length", "memory_usage_bytes", "memory_usage_mb",
+        ):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    @property
+    def key_cache(self):
+        return self._inner.key_cache
+
+    @property
+    def value_cache(self):
+        return self._inner.value_cache
+
     def update(
         self,
         key_states: torch.Tensor,
@@ -109,86 +128,76 @@ class TurboQuantKVCache(DynamicCache):
         layer_idx: int,
         cache_kwargs: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Update cache with new key/value states.
-
-        For layers in skip_layers (e.g. DeltaNet layers in Qwen3.5),
-        stores uncompressed. For attention layers, applies TurboQuant.
-        """
-        # Extend storage lists
-        while len(self._compressed_keys) <= layer_idx:
-            self._compressed_keys.append(None)
-            self._compressed_values.append(None)
-
-        should_compress = layer_idx not in self.skip_layers
-
-        if self._compressed_keys[layer_idx] is not None and should_compress:
-            old_keys = self._decompress(self._compressed_keys[layer_idx])
-            old_values = self._decompress(self._compressed_values[layer_idx])
-            full_keys = torch.cat([old_keys, key_states], dim=2)
-            full_values = torch.cat([old_values, value_states], dim=2)
-        elif len(self.key_cache) > layer_idx and self.key_cache[layer_idx].numel() > 0:
-            full_keys = torch.cat([self.key_cache[layer_idx], key_states], dim=2)
-            full_values = torch.cat([self.value_cache[layer_idx], value_states], dim=2)
-        else:
-            full_keys = key_states
-            full_values = value_states
-
-        # Compress attention layers, store DeltaNet layers as-is
-        if should_compress:
-            self._compressed_keys[layer_idx] = self._compress(full_keys)
-            self._compressed_values[layer_idx] = self._compress(full_values)
-
-        # Maintain parent class state for compatibility
-        if len(self.key_cache) <= layer_idx:
-            self.key_cache.append(full_keys)
-            self.value_cache.append(full_values)
-        else:
-            self.key_cache[layer_idx] = full_keys
-            self.value_cache[layer_idx] = full_values
-
+        full_keys, full_values = self._inner.update(key_states, value_states, layer_idx, cache_kwargs)
+        self._compressed_keys[layer_idx] = self._compress(full_keys)
+        self._compressed_values[layer_idx] = self._compress(full_values)
         return full_keys, full_values
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        if layer_idx < len(self._compressed_keys) and self._compressed_keys[layer_idx] is not None:
-            return self._compressed_keys[layer_idx]["shape"][2]
-        if layer_idx < len(self.key_cache):
-            return self.key_cache[layer_idx].shape[2]
-        return 0
-
-    def memory_usage_bytes(self) -> int:
-        """Report actual memory usage (compressed + uncompressed layers)."""
-        total = 0
-        for comp in self._compressed_keys + self._compressed_values:
-            if comp is None:
-                continue
-            for k, v in comp.items():
-                if isinstance(v, torch.Tensor):
-                    total += v.nelement() * v.element_size()
-        # Uncompressed layers (DeltaNet etc.)
-        for layer_idx in self.skip_layers:
-            if layer_idx < len(self.key_cache):
-                total += self.key_cache[layer_idx].nelement() * self.key_cache[layer_idx].element_size()
-                total += self.value_cache[layer_idx].nelement() * self.value_cache[layer_idx].element_size()
-        return total
-
-    def memory_usage_mb(self) -> float:
-        return self.memory_usage_bytes() / (1024 * 1024)
+        return self._inner.get_seq_length(layer_idx)
 
 
-def make_cache_for_model(model_id: str, bits: int = 3, mode: str = "mse") -> TurboQuantKVCache:
-    """Create a TurboQuantKVCache configured for a specific model.
+def make_qwen35_cache(config, bits: int = 3, mode: str = "mse", seed: int = 42):
+    """Create a TurboQuant cache for Qwen3.5 by subclassing its native cache class.
 
-    Automatically detects hybrid architectures and sets skip_layers.
+    This dynamically subclasses Qwen3_5DynamicCache so that isinstance checks pass
+    and the model's generate() method uses our cache properly.
     """
-    from turboquant.model_configs import get_model_config
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DynamicCache
 
-    config = get_model_config(model_id)
+    # Create a proper subclass of the model's own cache
+    class _TQQwen35Cache(_QuantizerMixin, Qwen3_5DynamicCache):
+        def __init__(self, cfg, bits, mode, seed):
+            Qwen3_5DynamicCache.__init__(self, cfg)
+            self._init_quantizer_state(bits, mode, seed)
 
-    skip_layers = set()
-    if config.attention_layer_indices is not None:
-        # Skip all layers that are NOT attention layers (e.g. DeltaNet)
-        all_layers = set(range(config.num_layers))
-        attn_layers = set(config.attention_layer_indices)
-        skip_layers = all_layers - attn_layers
+        def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+            is_attention = layer_idx in self.transformer_layers
+            orig_dtype = key_states.dtype
 
-    return TurboQuantKVCache(bits=bits, mode=mode, skip_layers=skip_layers)
+            if self.key_cache[layer_idx] is None:
+                full_keys = key_states
+                full_values = value_states
+            else:
+                if is_attention and layer_idx in self._compressed_keys:
+                    old_keys = self._decompress(self._compressed_keys[layer_idx]).to(orig_dtype)
+                    old_values = self._decompress(self._compressed_values[layer_idx]).to(orig_dtype)
+                    full_keys = torch.cat([old_keys, key_states], dim=2)
+                    full_values = torch.cat([old_values, value_states], dim=2)
+                else:
+                    full_keys = torch.cat([self.key_cache[layer_idx], key_states], dim=2)
+                    full_values = torch.cat([self.value_cache[layer_idx], value_states], dim=2)
+
+            if is_attention:
+                # Compress for storage
+                self._compressed_keys[layer_idx] = self._compress(full_keys)
+                self._compressed_values[layer_idx] = self._compress(full_values)
+                # Keep uncompressed temporarily — model uses it for THIS step's attention.
+                # It will be overwritten on the next update call.
+                self.key_cache[layer_idx] = full_keys.to(orig_dtype)
+                self.value_cache[layer_idx] = full_values.to(orig_dtype)
+            else:
+                self.key_cache[layer_idx] = full_keys
+                self.value_cache[layer_idx] = full_values
+
+            return self.key_cache[layer_idx], self.value_cache[layer_idx]
+
+    return _TQQwen35Cache(config, bits, mode, seed)
+
+
+def make_cache_for_model(model_id_or_config, bits: int = 3, mode: str = "mse"):
+    """Create a TurboQuant cache configured for a specific model.
+
+    Auto-detects Qwen3.5 hybrid architecture vs standard transformers.
+    """
+    from transformers import AutoConfig
+
+    if isinstance(model_id_or_config, str):
+        config = AutoConfig.from_pretrained(model_id_or_config, trust_remote_code=True)
+    else:
+        config = model_id_or_config
+
+    if hasattr(config, "layer_types") and "linear_attention" in getattr(config, "layer_types", []):
+        return make_qwen35_cache(config, bits=bits, mode=mode)
+
+    return TurboQuantKVCache(bits=bits, mode=mode)
